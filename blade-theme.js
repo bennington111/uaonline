@@ -580,6 +580,10 @@ body.km-lite .km-card-frame{clip-path:none;background:transparent;border:3px sol
   background:var(--km-accent);color:var(--km-on);
   clip-path:polygon(7px 0,100% 0,calc(100% - 7px) 100%,0 100%)}
 .km-yearb{min-width:3.6em}
+.km-ring{position:absolute;top:0;right:0;bottom:0;left:0;z-index:7;pointer-events:none;
+  border:5px solid var(--km-accent);opacity:0;transition:opacity .15s}
+.km-hero.km-focused .km-ring{opacity:1}
+.km-hero .km-blades.selector{outline:0}
 .km-desc{max-width:36em;margin-bottom:1em;color:#e1e7ff;
   display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .km-open{display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;
@@ -725,7 +729,7 @@ body.km-lite .km-blade{clip-path:none}
                 '</div></div>';
         }).join('');
 
-        var hero = $('<div class="km-hero"><div class="km-blades">' + blades + '</div></div>');
+        var hero = $('<div class="km-hero"><div class="km-blades">' + blades + '</div><div class="km-ring"></div></div>');
         container.prepend(hero);
 
         function activate(i) {
@@ -733,23 +737,36 @@ body.km-lite .km-blade{clip-path:none}
             hero.find('.km-blade').removeClass('on').eq(i).addClass('on');
         }
 
-        // Лише click (миша/дотик) — hero не потрапляє в навігацію пультом,
-        // тому Controller Lampa не зачіпається.
+        function open(i) {
+            var m = movies[i];
+            if (!m || !window.Lampa || !Lampa.Activity) return;
+            Lampa.Activity.push({
+                url: '', component: 'full', id: m.id, source: m.source || 'tmdb',
+                method: m.name && !m.title ? 'tv' : 'movie', card: m
+            });
+        }
+
+        // миша / дотик
         hero.find('.km-blade').on('click', function () {
             var i = +$(this).data('i');
             if (i !== cur) return activate(i);
-            var m = movies[i];
-            if (window.Lampa && Lampa.Activity) {
-                Lampa.Activity.push({
-                    url: '', component: 'full', id: m.id,
-                    method: m.name && !m.title ? 'tv' : 'movie', card: m
-                });
-            }
+            open(i);
         });
+
+        // API для керування пультом (див. секцію «Контролер hero»)
+        hero.data('km', {
+            cur: function () { return cur; },
+            last: movies.length - 1,
+            activate: activate,
+            open: function () { open(cur); }
+        });
+        ensureHeroController();
+        noteContent();
 
         var timer = setInterval(function () {
             if (!document.documentElement.contains(hero[0])) { clearInterval(timer); return; }
-            if (!hero[0].offsetParent) return;      // сторінка не активна — пауза
+            if (!hero[0].offsetParent) return;           // сторінка не активна — пауза
+            if (hero.hasClass('km-focused')) return;     // користувач керує сам — пауза
             activate((cur + 1) % movies.length);
         }, 7000);
         heroTimers.push(timer);
@@ -872,6 +889,172 @@ body.km-lite .km-blade{clip-path:none}
         heroTarget(root).css('transform', 'translate3d(0px,0px,0px)');
     }
 
+    /* ---------- Контролер hero: фокус і навігація пультом ---------- */
+    var lastContent = 'content';      // ім'я контролера списку на головній (запам'ятовуємо)
+    var heroCtrlReady = false;
+    var NOT_CONTENT = ['km_hero', 'head', 'menu', 'modal', 'select', 'settings', 'settings_component',
+                       'settings_param', 'search', 'player', 'keyboard', 'navigation_bar'];
+
+    function ctrlName() {
+        try { var e = Lampa.Controller.enabled(); return e && e.name; } catch (x) { return ''; }
+    }
+
+    function overlayOpen() {
+        // лише за іменем активного контролера: DOM-ознаки (.modal, .selectbox, settings--open)
+        // виявились ненадійними — ці елементи можуть лишатися в DOM після закриття
+        return /^(modal|select|settings|search|player|keyboard)/.test(ctrlName() || '');
+    }
+
+    function noteContent() {
+        var n = ctrlName();
+        if (/^items_line/.test(n)) return;          // контролер горизонтального рядка — не підходить
+        if (n && NOT_CONTENT.indexOf(n) < 0 && !overlayOpen()) lastContent = n;
+    }
+
+    function heroApi() {
+        var root = activeRoot();
+        return root && root.length ? root.find('.km-hero').first().data('km') : null;
+    }
+
+    function focusHero() {
+        var root = activeRoot(), hero = root.find('.km-hero').first();
+        if (!hero.length) return false;
+        var sel = hero.find('.km-blades');
+
+        // прибрати фокус зі старих елементів сторінки
+        root.find('.selector.focus, .card.focus').removeClass('focus');
+        sel.addClass('selector');
+        hero.addClass('km-focused');
+        try {
+            Lampa.Controller.collectionSet(hero);
+            Lampa.Controller.collectionFocus(sel[0], hero);
+        } catch (e) { sel.addClass('focus'); }
+        revealHero();
+        return true;
+    }
+
+    function blurHero() {
+        $('.km-hero').removeClass('km-focused').find('.km-blades').removeClass('focus selector');
+    }
+
+    var bypassHook = false;
+
+    function leaveTo(name) {
+        blurHero();
+        bypassHook = true;
+        try { Lampa.Controller.toggle(name); } catch (e) {}
+        bypassHook = false;
+    }
+
+    /* Головний механізм: обгортка Lampa.Controller.toggle.
+     * Lampa сама перемикає контролери (меню→контент, шапка→контент, перший рядок→шапка).
+     * Ми підміняємо ціль на 'km_hero', якщо на сторінці є акордеон — тоді він стає
+     * «нульовим рядком» навігації і одразу отримує фокус. */
+    var toggleHooked = false;
+
+    function shouldRedirect(target) {
+        if (bypassHook || target === 'km_hero') return false;
+        if (!flag('km_enabled', true) || !flag('km_hero', true)) return false;
+        if (!isMain() || overlayOpen()) return false;
+        var root = activeRoot();
+        if (!root || !root.length || !root.find('.km-hero').length) return false;
+        var cur = ctrlName();
+        if (cur === 'km_hero') return false;
+        var targetIsContent = !!target && NOT_CONTENT.indexOf(target) < 0;
+        var curIsContent = !!cur && NOT_CONTENT.indexOf(cur) < 0;
+        if (targetIsContent && (cur === 'menu' || cur === 'head')) return true;       // меню/шапка → контент
+        if (target === 'head' && curIsContent && isInFirstLine(root)) return true;     // перший рядок → вгору
+        return false;
+    }
+
+    function installToggleHook() {
+        if (toggleHooked || !window.Lampa || !Lampa.Controller || typeof Lampa.Controller.toggle !== 'function') return;
+        toggleHooked = true;
+        var orig = Lampa.Controller.toggle;
+        Lampa.Controller.toggle = function (name) {
+            var args = Array.prototype.slice.call(arguments);
+            try {
+                noteContent();
+                if (!bypassHook && isMain() && $('.km-hero').length) {
+                    var rr = activeRoot();
+                    log('toggle ' + ctrlName() + ' -> ' + name +
+                        ' | firstLine=' + isInFirstLine(rr) + ' overlay=' + overlayOpen());
+                }
+                if (shouldRedirect(name)) {
+                    log('toggle ' + ctrlName() + ' -> ' + name + '  REDIRECT to km_hero');
+                    ensureHeroController();
+                    args[0] = 'km_hero';
+                }
+            } catch (e) { log('hook error: ' + e); }
+            return orig.apply(this, args);
+        };
+    }
+
+    function ensureHeroController() {
+        if (heroCtrlReady || !window.Lampa || !Lampa.Controller) return;
+        heroCtrlReady = true;
+        Lampa.Controller.add('km_hero', {
+            toggle: function () {
+                if (!focusHero()) leaveTo(lastContent);
+            },
+            left: function () {
+                var api = heroApi();
+                if (api && api.cur() > 0) api.activate(api.cur() - 1);
+                else leaveTo('menu');
+            },
+            right: function () {
+                var api = heroApi();
+                if (api && api.cur() < api.last) api.activate(api.cur() + 1);
+            },
+            up: function () { leaveTo('head'); },
+            down: function () {
+                leaveTo(lastContent);
+                // якщо ім'я контролера було невірним — пробуємо типові
+                setTimeout(function () {
+                    if (ctrlName() === 'km_hero') { try { Lampa.Controller.toggle('content'); } catch (e) {} }
+                }, 0);
+            },
+            enter: function () { var api = heroApi(); if (api) api.open(); },
+            back: function () {
+                blurHero();
+                try { Lampa.Activity.backward(); } catch (e) {}
+            }
+        });
+    }
+
+    // Перехоплюємо стрілки ДО Lampa: шлях  меню → hero → (вгору: шапка / вниз: рядки)
+    function isInFirstLine(root) {
+        var f = root.find('.selector.focus').first();
+        var line = root.find('.items-line').first();
+        return !!(f.length && line.length && $.contains(line[0], f[0]));
+    }
+
+    function onKeyCapture(e) {
+        var k = e.keyCode;
+        if (k !== 38 && k !== 39 && k !== 40) return;
+        if (!flag('km_enabled', true) || !flag('km_hero', true)) return;
+        if (!isMain()) return;
+        var root = activeRoot();
+        if (!root || !root.length || !root.find('.km-hero').length) return;
+
+        var name = ctrlName();
+        if (name === 'km_hero' || overlayOpen()) return;
+        noteContent();
+        log('key ' + k + ' ctrl=' + name + ' firstLine=' + isInFirstLine(root));
+
+        var go = false;
+        if (k === 39 && name === 'menu') go = true;
+        else if (k === 40 && name === 'head') go = true;
+        else if (k === 38 && NOT_CONTENT.indexOf(name) < 0 && isInFirstLine(root)) go = true;
+        if (!go) return;
+
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.stopImmediatePropagation) e.stopImmediatePropagation();
+        ensureHeroController();
+        try { Lampa.Controller.toggle('km_hero'); } catch (x) {}
+    }
+
     // Діагностика: у консолі виконайте  BladeTheme.debug()
     function debug() {
         var act = activeActivity(), root = activeRoot();
@@ -889,7 +1072,8 @@ body.km-lite .km-blade{clip-path:none}
             firstCardJqueryDataKeys: first.length ? Object.keys(first.data() || {}) : null,
             firstCardOwnKeys: first.length ? Object.keys(first[0]).slice(0, 15) : null,
             heroInDom: $('.km-hero').length,
-            log: heroLog.slice(-10)
+            controller: ctrlName(), lastContent: lastContent, toggleHooked: toggleHooked, overlay: overlayOpen(), firstLine: isInFirstLine(root),
+            log: heroLog.slice(-25)
         };
         console.log('[Blade] debug', info);
         return info;
@@ -933,6 +1117,8 @@ body.km-lite .km-blade{clip-path:none}
             if (!flag('km_enabled', true)) { Theme.remove(); return; }
             Theme.injectCSS();
             Theme.injectFont();
+            window.removeEventListener('keydown', onKeyCapture, true);
+            window.addEventListener('keydown', onKeyCapture, true);
             // фокус на елементах шапки (Вгору з першого рядка) → показати акордеон
             $(document.body).off('hover:focus.km').on('hover:focus.km', '.head .selector', function () {
                 setTimeout(revealHero, 40);
@@ -954,6 +1140,8 @@ body.km-lite .km-blade{clip-path:none}
         remove: function () {
             stopObserver();
             $(document.body).off('.km');
+            window.removeEventListener('keydown', onKeyCapture, true);
+            blurHero();
             clearHero();
             var s = document.getElementById(STYLE_ID); if (s) s.parentNode.removeChild(s);
             var f = document.getElementById(FONT_ID);  if (f) f.parentNode.removeChild(f);
@@ -967,6 +1155,8 @@ body.km-lite .km-blade{clip-path:none}
     };
 
     Theme.debug = debug;
+    // тест із консолі: BladeTheme.focusHero() — вручну передати фокус на акордеон
+    Theme.focusHero = function () { ensureHeroController(); Lampa.Controller.toggle('km_hero'); return ctrlName(); };
     window.BladeTheme = Theme;   // для відладки з консолі: BladeTheme.remove() / .apply()
 
     /* ================================================================
@@ -1052,6 +1242,7 @@ body.km-lite .km-blade{clip-path:none}
     function start() {
         try { registerSettings(); } catch (e) { console.log('Blade Theme: settings error', e); }
         Theme.apply();
+        installToggleHook();
         bindActivity();
     }
 
