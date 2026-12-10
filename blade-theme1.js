@@ -329,6 +329,9 @@ body .full-start__button.focus svg [stroke]:not([stroke="none"]){stroke:var(--km
 body .full-start__button{clip-path:var(--km-blade)}
 
 /* ---------- НАЛАШТУВАННЯ ---------- */
+/* Вкладена сторінка About відкривається тільки кнопкою всередині Blade Theme.
+   Не показуємо автоматично зареєстрований нею компонент у кореневому списку Settings. */
+.settings-folder[data-component="km_blade_about"]{display:none}
 body:not(.glass--style) .settings__content{background-color:var(--km-panel)}
 .settings-param,.settings-folder{border-radius:0;transition:background-color .2s,color .2s}
 .settings-param__value{color:var(--km-accent)}
@@ -971,7 +974,9 @@ body.km-lite .km-blade{clip-path:none}
         bypassHook = true;
 
         try {
-            // Нативний контент-контролер сам прокручує активний лайн.
+            // Нативний контент-контролер сам прокручує вертикальний scroll:
+            // Main.toggle() викликає items_line.toggle(), а items_line.toggle()
+            // collectionSet() + collectionFocus() запускають штатне оновлення Scroll.
             Lampa.Controller.toggle('content');
         } catch (e) {
             log('leave hero to content failed: ' + e);
@@ -979,29 +984,60 @@ body.km-lite .km-blade{clip-path:none}
             bypassHook = false;
         }
 
-        // Hero не є елементом нативної колекції Main: він розміщений у scroll__content
-        // поверх рядків. Після повернення в 'content' явно прокручуємо нативний
-        // вертикальний Scroll до першого items-line і передаємо фокус його картці.
+        // Hero є дочірнім елементом scroll__content, а не рядком-карток.
+        // Main.toggle() повертає останню позицію контенту, але не прокручує
+        // вертикальний scroll до конкретного items-line після вставки hero.
+        // Тому після нативного перемикання шукаємо зовнішній Scroll головної
+        // сторінки і явно прокручуємо його до першого лайн-фільмів.
         setTimeout(function () {
             var root = activeRoot();
             var line = root && root.find('.items-line').first();
             var card = line && line.find('.card.selector, .card').first();
             if (!line || !line.length || !card || !card.length) return;
 
-            try {
-                // html.Scroll установлюється в реалізації Lampa Scroll для самого контейнера.
-                // update(line) саме прокручує вертикальний scroll до видимого рядка.
-                root.find('.scroll').each(function () {
-                    if (this.contains && this.contains(line[0]) && this.Scroll && typeof this.Scroll.update === 'function') {
-                        this.Scroll.update(line, false);
-                        return false;
-                    }
-                });
+            var mainScroll = null;
+            root.find('.scroll').each(function () {
+                // Горизонтальний Scroll рядка НЕ містить самого wrapper .items-line.
+                // Саме тому this.contains(line[0]) знаходить зовнішній scroll головної.
+                if (this.contains && this.contains(line[0]) &&
+                    this.Scroll && typeof this.Scroll.update === 'function') {
+                    mainScroll = this.Scroll;
+                    return false;
+                }
+            });
 
-                Lampa.Controller.collectionSet(line);
-                Lampa.Controller.collectionFocus(card[0], line);
-                card.trigger('hover:focus');
-                log('hero down: focused first line card ' + (card.attr('data-name') || ''));
+            try {
+                // immediate() задає точну позицію без конфлікту з restorePosition
+                // і не викликає анімацію, яка могла перехопити/скасувати прокрутку.
+                var enabled = Lampa.Controller.enabled();
+                if (enabled && enabled.name === 'items_line' &&
+                    enabled.controller && typeof enabled.controller.toggle === 'function') {
+                    // Нативний items_line.toggle() відновлює колекцію секції і ставить
+                    // фокус на збережену картку рядка. Викликаємо його до прокрутки,
+                    // щоб фокус не залишився поза активним лайн-контролером.
+                    enabled.controller.toggle();
+                }
+                if (mainScroll && typeof mainScroll.immediate === 'function') {
+                    // Нативний items_line.toggle() і Main.restorePosition() можуть
+                    // завершити свої зміни пізніше. Повторна стабілізація після 280 ms
+                    // повертає зовнішній Scroll до реального верхнього лайн-фокуса.
+                    mainScroll.immediate(line, false);
+
+                    // Нативний фокус повторно повідомляє hover:focus; в цей момент
+                    // ще раз утримуємо зовнішній Scroll на першому items-line.
+                    card.off('hover:focus.kmHeroLine').on('hover:focus.kmHeroLine', function () {
+                        if (ctrlName() === 'items_line') mainScroll.immediate(line, false);
+                    });
+
+                    setTimeout(function () {
+                        if (ctrlName() !== 'items_line') return;
+                        mainScroll.immediate(line, false);
+                    }, 280);
+                } else if (mainScroll && typeof mainScroll.update === 'function') {
+                    mainScroll.update(line, false);
+                }
+                log('hero down: line=' + String(line.find('.items-line__title').text()).trim() +
+                    ' card=' + String(card.find('.card__title').text()).trim());
             } catch (e) {
                 log('hero down line focus failed: ' + e);
             }
@@ -1236,6 +1272,29 @@ body.km-lite .km-blade{clip-path:none}
 
         Lampa.Lang.add(LANG);
 
+        // Вкладена сторінка «Про нас». Компонент реєструється для Settings.create(),
+        // але приховується в кореневому списку налаштувань через CSS нижче.
+        Lampa.SettingsApi.addComponent({
+            component: 'km_blade_about',
+            name: T('km_about'),
+            icon: '<svg viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg"><circle cx="32" cy="32" r="26" stroke="currentColor" stroke-width="5"/><circle cx="32" cy="20" r="4" fill="currentColor"/><path d="M28 30h6v18h-6z" fill="currentColor"/></svg>'
+        });
+        Lampa.SettingsApi.addParam({
+            component: 'km_blade_about',
+            param: { type: 'title' },
+            field: { name: T('km_about_title') }
+        });
+        Lampa.SettingsApi.addParam({
+            component: 'km_blade_about',
+            param: { type: 'static' },
+            field: { name: T('km_author'), description: T('km_author_value') }
+        });
+        Lampa.SettingsApi.addParam({
+            component: 'km_blade_about',
+            param: { type: 'static' },
+            field: { name: T('km_version'), description: T('km_version_value') }
+        });
+
         Lampa.SettingsApi.addComponent({
             component: 'km_blade',
             name: T('km_title'),
@@ -1273,33 +1332,22 @@ body.km-lite .km-blade{clip-path:none}
         trigger('km_year', true, 'km_year');
         trigger('km_hero', true, 'km_hero');
 
-        // Пункт меню відкриває окреме модальне вікно з автором і версією.
-        // Він має бути останнім пунктом саме всередині компонента Blade Theme.
+        // Пункт «Про нас» відкриває вкладений нативний компонент Settings,
+        // а не модальне вікно поверх налаштувань.
         Lampa.SettingsApi.addParam({
             component: 'km_blade',
             param: { name: 'km_about', type: 'button' },
             field: { name: T('km_about') },
             onChange: function () {
-                var html = $(
-                    '<div class="km-about" style="padding:1.2em 1.5em">' +
-                    '<div style="font-size:1.5em;font-weight:800;margin-bottom:.8em">' +
-                    esc(T('km_about_title')) + '</div>' +
-                    '<div style="margin-bottom:.45em">' + esc(T('km_author')) + ': ' +
-                    esc(PLUGIN_AUTHOR) + '</div>' +
-                    '<div>' + esc(T('km_version')) + ': ' +
-                    esc(PLUGIN_VERSION) + '</div>' +
-                    '</div>'
-                );
-
-                Lampa.Modal.open({
-                    title: T('km_about'),
-                    html: html,
-                    size: 'small',
-                    onBack: function () {
-                        Lampa.Modal.close();
-                        Lampa.Controller.toggle('settings_component');
-                    }
-                });
+                try {
+                    Lampa.Settings.create('km_blade_about', {
+                        onBack: function () {
+                            Lampa.Settings.create('km_blade');
+                        }
+                    });
+                } catch (e) {
+                    console.log('Blade Theme: cannot open About component', e);
+                }
             }
         });
     }
